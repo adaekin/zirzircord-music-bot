@@ -6,9 +6,8 @@
 hangi oturuma (davet koduna) katılacağını sorar. Komutlar (oturumdaki herhangi bir yazı kanalında,
 normal mesaj olarak):
   -play <link veya şarkı adı>   çal / sıraya ekle (sıra en fazla 10, şarkı en fazla 10 dk)
-  -skip                         sıradaki şarkıya geç
-  -stop                         durdur, sırayı temizle, ses kanalından çık
-  -queue                        sırayı göster
+  -search <ad>                  YouTube, Spotify, SoundCloud'da ara; numarayla seç
+  -help                         bütün komutlar
 """
 from __future__ import annotations
 
@@ -18,12 +17,14 @@ import logging
 import os
 import re
 import sys
+import time
 from pathlib import Path
 
 from livekit import rtc
 
 import music
-from music import MAX_DURATION, MAX_QUEUE, SessionPlayer, UserError
+import search
+from music import MAX_DURATION, MAX_QUEUE, SessionPlayer, UserError, fmt_time
 from zirzir import TOKEN_RE, ApiError, ZirZirClient
 
 # Emojiler eski Windows konsollarında / yönlendirilmiş çıktıda hata vermesin.
@@ -38,6 +39,24 @@ CONFIG = ROOT / "config.json"
 DEFAULT_API = "https://api.yagizylldrm.dev"
 PREFIX = "-"
 NEEDED_SCOPES = ("messages.read", "messages.write", "voice.connect", "voice.speak")
+SELECT_SECONDS = 60  # arama sonucundan seçim süresi
+ALIASES = {"p": "play", "s": "search", "n": "skip", "q": "queue"}
+COMMANDS = ("play", "search", "skip", "stop", "queue", "loop", "np", "pause", "resume", "remove", "shuffle", "help")
+COMMAND_RE = re.compile(rf"^{re.escape(PREFIX)}({'|'.join([*COMMANDS, *ALIASES])})(?:\s+(.*))?$", re.S | re.I)
+LOOP_NAMES = {"off": "kapalı", "song": "şarkı", "queue": "sıra"}
+HELP = "\n".join([
+    f"**{PREFIX}play** <link/ad> ({PREFIX}p): çal ya da sıraya ekle",
+    f"**{PREFIX}search** <ad> ({PREFIX}s): ara, numarayla seç",
+    f"**{PREFIX}skip** ({PREFIX}n): sonraki şarkı",
+    f"**{PREFIX}stop**: durdur, sırayı temizle",
+    f"**{PREFIX}pause** / **{PREFIX}resume**: duraklat / devam et",
+    f"**{PREFIX}loop** song|queue|off: tekrarla",
+    f"**{PREFIX}np**: çalan şarkı",
+    f"**{PREFIX}queue** ({PREFIX}q): sırayı göster",
+    f"**{PREFIX}remove** <no>: sıradan sil",
+    f"**{PREFIX}shuffle**: sırayı karıştır",
+    f"**{PREFIX}help**: bu liste",
+])
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)-7s %(message)s", datefmt="%H:%M:%S")
 for noisy in ("livekit", "socketio", "engineio", "aiohttp"):
@@ -90,8 +109,11 @@ def parse_code(raw: str) -> str:
 
 # ---------------------------------------------------------------- bot
 class MusicBot:
-    def __init__(self, client: ZirZirClient):
+    def __init__(self, client: ZirZirClient, spotify: search.Spotify | None = None):
         self.client = client
+        self.spotify = spotify
+        # (channelId, userId) -> (arama sonuçları, son seçim anı)
+        self.pending: dict[tuple[str, str], tuple[list[search.Result], float]] = {}
         self.players: dict[str, SessionPlayer] = {}
         self.announce_channel: dict[str, str] = {}
         self.names: dict[str, dict[str, str]] = {}  # sessionId -> userId -> görünen ad
@@ -138,18 +160,27 @@ class MusicBot:
                 await sp.stop(announce_text="👋 Ses kanalında kimse kalmadı, müziği durdurdum.")
 
     async def on_message(self, m):
-        """-play / -skip / -stop / -queue mesajları (messages.read izni gerekir)."""
+        """Komut mesajları ve arama seçimleri (messages.read izni gerekir)."""
         me = self.client.user["id"] if self.client.user else None
         content = (m.get("content") or "").strip()
-        if not content.startswith(PREFIX) or m.get("authorId") in (None, me):
+        if m.get("authorId") in (None, me):
             return
-        match = re.match(rf"^{re.escape(PREFIX)}(play|p|skip|s|stop|queue|q)(?:\s+(.*))?$", content, re.S | re.I)
-        if not match:
+        match = COMMAND_RE.match(content)
+        key = (m.get("channelId"), m.get("authorId"))
+        picking = not match and key in self.pending and re.fullmatch(r"\d{1,2}", content)
+        if picking and time.monotonic() > self.pending[key][1]:
+            del self.pending[key]
+            return
+        if not (match or picking):
             return
         session = self.client.session_of(m["channelId"])
         if not session:
             return
-        name = {"p": "play", "s": "skip", "q": "queue"}.get(match.group(1).lower(), match.group(1).lower())
+        if match:
+            name = ALIASES.get(match.group(1).lower(), match.group(1).lower())
+            arg = (match.group(2) or "").strip()
+        else:
+            name, arg = "pick", content
         user = {"id": m["authorId"], "displayName": await self.display_name(session["sessionId"], m["authorId"])}
 
         async def reply(text: str):
@@ -159,7 +190,7 @@ class MusicBot:
                 log.warning("Kanala yazılamadı (%s): %s", e.code, text)
 
         try:
-            await self.handle(session["sessionId"], m["channelId"], user, name, (match.group(2) or "").strip(), reply)
+            await self.handle(session["sessionId"], m["channelId"], user, name, arg, reply)
         except UserError as e:
             await reply(f"⚠️ {e}")
         except ApiError as e:
@@ -188,25 +219,21 @@ class MusicBot:
         if name == "play":
             if not arg:
                 raise UserError(f"Kullanım: {PREFIX}play <link veya şarkı adı>")
-            if len(sp.queue) >= MAX_QUEUE:
-                raise UserError(f"Sıra dolu (en fazla {MAX_QUEUE} şarkı).")
-            voice_channel = await self.find_voice_channel(session_id, user["id"], sp)
-            if not voice_channel:
-                raise UserError(f"Önce bir ses kanalına katıl, sonra {PREFIX}play yaz.")
-            log.info("%s: %splay %s", user.get("displayName"), PREFIX, arg)
-            track = await music.resolve(arg, user.get("displayName") or "?")
-            await sp.ensure_voice(voice_channel)
-            pos = sp.add(track)
-            if pos == 0:
-                await reply(f"🎵 İndiriliyor, birazdan çalacak: {track.label()}")
-            else:
-                await reply(f"➕ Sıraya eklendi (#{pos}): {track.label()}")
+            await self.play(session_id, user, arg, reply)
+        elif name == "search":
+            if not arg:
+                raise UserError(f"Kullanım: {PREFIX}search <şarkı adı> (atlamak için {PREFIX}skip ya da {PREFIX}n)")
+            await self.search(channel_id, user, arg, reply)
+        elif name == "pick":
+            await self.pick(session_id, channel_id, user, int(arg), reply)
+        elif name == "help":
+            await reply(HELP)
         elif name == "skip":
             cur = sp.skip()
             if not cur:
                 raise UserError("Şu an çalan bir şey yok.")
-            nxt = sp.queue[0].label() if sp.queue else None
-            await reply(f"⏭️ Geçildi: **{cur.title}**" + (f" — sıradaki: {nxt}" if nxt else " — sırada başka şarkı yok."))
+            nxt = sp.queue[0] if sp.queue else (cur if sp.loop_mode == "queue" else None)
+            await reply(f"⏭️ Geçildi: **{cur.title}**" + (f" — sıradaki: {nxt.label()}" if nxt else " — sırada başka şarkı yok."))
         elif name == "stop":
             if not sp.current and not sp.queue and not sp.voice:
                 raise UserError("Zaten bir şey çalmıyor.")
@@ -217,7 +244,82 @@ class MusicBot:
             if sp.current:
                 lines.append(f"▶️ Şimdi: {sp.current.label()}")
             lines += [f"{i}. {t.label()} — {t.requester}" for i, t in enumerate(sp.queue, 1)]
+            if lines:
+                total = sum(t.duration for t in [sp.current, *sp.queue] if t)
+                lines.append(f"⏱️ Toplam: {fmt_time(total)} · 🔁 Loop: {LOOP_NAMES[sp.loop_mode]}")
             await reply("\n".join(lines) if lines else "Sıra boş.")
+        elif name == "loop":
+            mode = arg.lower()
+            if not mode:
+                await reply(f"🔁 Loop: {LOOP_NAMES[sp.loop_mode]}")
+                return
+            if mode not in LOOP_NAMES:
+                raise UserError(f"Kullanım: {PREFIX}loop song|queue|off")
+            sp.set_loop(mode)
+            await reply(f"🔁 Loop: {LOOP_NAMES[mode]}")
+        elif name == "np":
+            cur = sp.current
+            if not cur:
+                raise UserError("Şu an çalan bir şey yok.")
+            state = "⏸️ Duraklatıldı" if sp.paused else "▶️ Şimdi"
+            elapsed = fmt_time(sp.elapsed) if sp.elapsed >= 1 else "0:00"
+            await reply(f"{state}: **{cur.title}** [{elapsed} / {fmt_time(cur.duration)}] — isteyen: {cur.requester}")
+        elif name == "pause":
+            sp.pause()
+            await reply(f"⏸️ Duraklatıldı. Devam için {PREFIX}resume.")
+        elif name == "resume":
+            sp.resume()
+            await reply("▶️ Devam ediyor.")
+        elif name == "remove":
+            if not arg.isdecimal():
+                raise UserError(f"Kullanım: {PREFIX}remove <sıra numarası>")
+            await reply(f"🗑️ Sıradan silindi: {sp.remove(int(arg)).label()}")
+        elif name == "shuffle":
+            sp.shuffle()
+            await reply("🔀 Sıra karıştırıldı.")
+
+    async def play(self, session_id, user, query, reply):
+        sp = self.player(session_id)
+        if len(sp.queue) >= MAX_QUEUE:
+            raise UserError(f"Sıra dolu (en fazla {MAX_QUEUE} şarkı).")
+        voice_channel = await self.find_voice_channel(session_id, user["id"], sp)
+        if not voice_channel:
+            raise UserError(f"Önce bir ses kanalına katıl, sonra {PREFIX}play yaz.")
+        log.info("%s: %splay %s", user.get("displayName"), PREFIX, query)
+        track = await music.resolve(query, user.get("displayName") or "?")
+        await sp.ensure_voice(voice_channel)
+        pos = sp.add(track)
+        if pos == 0:
+            await reply(f"🎵 İndiriliyor, birazdan çalacak: {track.label()}")
+        else:
+            await reply(f"➕ Sıraya eklendi (#{pos}): {track.label()}")
+
+    async def search(self, channel_id, user, term, reply):
+        key = (channel_id, user["id"])
+        self.pending.pop(key, None)
+        results, notes = await search.search_all(term, self.spotify)
+        if not results:
+            raise UserError(" ".join(["Sonuç bulunamadı.", *notes]))
+        self.pending[key] = (results, time.monotonic() + SELECT_SECONDS)
+        lines = [f"🔎 Sonuçlar ({SELECT_SECONDS} sn içinde numara yaz):"]
+        lines += [f"{i}. [{r.source}] {r.title[:80]} [{fmt_time(r.duration)}]" for i, r in enumerate(results, 1)]
+        lines += [f"⚠️ {n}" for n in notes]
+        await reply("\n".join(lines))
+
+    async def pick(self, session_id, channel_id, user, number, reply):
+        key = (channel_id, user["id"])
+        entry = self.pending.get(key)
+        if not entry:
+            return
+        results = entry[0]
+        if not 1 <= number <= len(results):
+            raise UserError(f"1-{len(results)} arası bir numara yaz.")
+        del self.pending[key]  # aynı numara iki kez yazılırsa şarkı iki kez eklenmesin
+        try:
+            await self.play(session_id, user, results[number - 1].query, reply)
+        except Exception:
+            self.pending.setdefault(key, entry)  # sorunu giderip aynı numarayı tekrar yazabilsin
+            raise
 
     def player(self, session_id: str) -> SessionPlayer:
         sp = self.players.get(session_id)
@@ -283,9 +385,16 @@ class MusicBot:
 
 
 # ---------------------------------------------------------------- başlangıç
+def make_spotify(cfg: dict) -> search.Spotify | None:
+    # Ortam değişkenleri config.json'a göre önceliklidir.
+    client_id = os.environ.get("ZZ_SPOTIFY_ID", "").strip() or cfg.get("spotify_id", "")
+    secret = os.environ.get("ZZ_SPOTIFY_SECRET", "").strip() or cfg.get("spotify_secret", "")
+    return search.Spotify(client_id, secret) if client_id and secret else None
+
+
 async def run(cfg: dict, code: str):
     client = ZirZirClient(cfg["api_url"], cfg["token"])
-    bot = MusicBot(client)
+    bot = MusicBot(client, make_spotify(cfg))
     music.clean_download_dir()
     try:
         if code:
@@ -322,7 +431,9 @@ async def run(cfg: dict, code: str):
             await client.set_commands([])  # önceki sürümün kaydettiği /play vb. komutları kaldır
         except ApiError:
             pass
-        print(f"📝 Komutlar: {PREFIX}play <link/isim>, {PREFIX}skip, {PREFIX}stop, {PREFIX}queue")
+        print(f"📝 Komutlar: {', '.join(PREFIX + c for c in COMMANDS)}")
+        if not bot.spotify:
+            print("ℹ️ Spotify ayarlı değil: arama YouTube ve SoundCloud ile çalışır (README → Spotify).")
         print(f"🎧 Hazır. Sıra limiti {MAX_QUEUE}, şarkı başına en fazla {MAX_DURATION // 60} dk. Kapatmak için Ctrl+C.\n")
         await gateway
     finally:

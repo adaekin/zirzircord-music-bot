@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import random
 import re
 import uuid
 from collections import deque
@@ -184,6 +185,9 @@ class SessionPlayer:
         self.skip_event = asyncio.Event()
         self.idle_task: asyncio.Task | None = None
         self.lock = asyncio.Lock()
+        self.loop_mode = "off"  # off | song | queue
+        self.paused = False
+        self.frames = 0         # çalan şarkıdan gönderilen 10 ms'lik çerçeve sayısı
 
     # -- ses kanalı
     async def ensure_voice(self, channel_id: str):
@@ -219,20 +223,25 @@ class SessionPlayer:
         return len(self.queue)
 
     async def _loop(self):
+        repeating: Track | None = None  # şarkı loop'unda yeniden çalınan (tekrar duyurulmaz)
         try:
             while self.queue:
                 track = self.queue.popleft()
                 self.current = track
                 self.skip_event.clear()
+                self.paused = False
+                self.frames = 0
+                ok = False  # hata vermeden bitti ya da geçildi: loop'ta tekrar çalınabilir
                 try:
                     start_download(track)
                     if self.queue:
                         start_download(self.queue[0])
                     path = await track.download
-                    if track.discarded or self.skip_event.is_set():
-                        continue
-                    self.announce(f"▶️ Çalıyor: {track.label()} — isteyen: {track.requester}")
-                    await self._play_file(path)
+                    if not (track.discarded or self.skip_event.is_set()):
+                        if track is not repeating:
+                            self.announce(f"▶️ Çalıyor: {track.label()} — isteyen: {track.requester}")
+                        await self._play_file(path)
+                    ok = True
                 except UserError as e:
                     self.announce(f"⚠️ {e}")
                 except asyncio.CancelledError:
@@ -241,11 +250,21 @@ class SessionPlayer:
                     log.exception("Çalma hatası")
                     self.announce(f"⚠️ **{track.title}** çalınamadı: {e}")
                 finally:
-                    track.discard()  # şarkı bitti/geçildi: mp3'ü sil
+                    repeating = None
+                    if ok and self.loop_mode == "song":
+                        repeating = track
+                        self.queue.appendleft(track)
+                    elif ok and self.loop_mode == "queue":
+                        self.queue.append(track)
+                    else:
+                        if self.loop_mode == "song":
+                            self.loop_mode = "off"  # hatalı şarkının loop'u sonrakine geçmesin
+                        track.discard()  # şarkı bitti/geçildi: mp3'ü sil
                     self.current = None
         finally:
             self.current = None
             if not self.queue:
+                self.loop_mode = "off"
                 self._schedule_idle()
 
     async def _play_file(self, path: Path):
@@ -257,9 +276,13 @@ class SessionPlayer:
             "-f", "s16le", "-ac", str(CHANNELS), "-ar", str(SAMPLE_RATE), "pipe:1",
             stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL,
         )
+        sent = 0
         try:
             assert proc.stdout
             while not self.skip_event.is_set() and not vc.closed:
+                if self.paused:
+                    await asyncio.sleep(0.02)
+                    continue
                 try:
                     chunk = await proc.stdout.readexactly(FRAME_BYTES)
                 except asyncio.IncompleteReadError as e:
@@ -268,6 +291,10 @@ class SessionPlayer:
                         await vc.source.capture_frame(rtc.AudioFrame(chunk, SAMPLE_RATE, CHANNELS, FRAME_SAMPLES))
                     break
                 await vc.source.capture_frame(rtc.AudioFrame(chunk, SAMPLE_RATE, CHANNELS, FRAME_SAMPLES))
+                sent += 1
+                self.frames = sent
+            if not sent and not self.skip_event.is_set() and not vc.closed:
+                raise UserError("Ses dosyası okunamadı.")  # loop'ta sonsuz tekrarı da önler
             if self.skip_event.is_set() or vc.closed:
                 vc.source.clear_queue()
             else:
@@ -286,15 +313,63 @@ class SessionPlayer:
                 log.warning("ffmpeg kapanmayı beklerken zaman aşımı")
 
     # -- komutlar
+    @property
+    def elapsed(self) -> float:
+        return self.frames / 100
+
+    def set_loop(self, mode: str):
+        if mode == "song" and not self.current:
+            raise UserError("Şu an çalan bir şey yok.")
+        if mode == "queue" and not (self.current or self.queue):
+            raise UserError("Sıra boş.")
+        self.loop_mode = mode
+
+    def pause(self):
+        if not self.current:
+            raise UserError("Şu an çalan bir şey yok.")
+        self.paused = True
+
+    def resume(self):
+        if not self.paused:
+            raise UserError("Duraklatılmış bir şey yok.")
+        self.paused = False
+
+    def remove(self, position: int) -> Track:
+        """Sıradaki `position` numaralı (1'den başlar) şarkıyı siler."""
+        if not 1 <= position <= len(self.queue):
+            raise UserError("Sırada o numarada şarkı yok.")
+        track = self.queue[position - 1]
+        del self.queue[position - 1]
+        track.discard()
+        self._prefetch()
+        return track
+
+    def shuffle(self):
+        if len(self.queue) < 2:
+            raise UserError("Karıştırmak için sırada en az 2 şarkı olmalı.")
+        items = list(self.queue)
+        random.shuffle(items)
+        self.queue = deque(items)
+        self._prefetch()
+
+    def _prefetch(self):
+        if self.queue and self.current:
+            start_download(self.queue[0])
+
     def skip(self) -> Track | None:
         cur = self.current
         if cur:
+            if self.loop_mode == "song":
+                self.loop_mode = "off"
+            self.paused = False
             self.skip_event.set()
             if self.voice and not self.voice.closed:
                 self.voice.source.clear_queue()
         return cur
 
     async def stop(self, leave: bool = True, announce_text: str | None = None):
+        self.loop_mode = "off"  # döngü, iptal edilen şarkıyı sıraya geri koymasın
+        self.paused = False
         for t in self.queue:
             t.discard()
         self.queue.clear()

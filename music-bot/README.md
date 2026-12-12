@@ -9,13 +9,21 @@ desteklediği diğer siteler) şarkılarını mp3 olarak indirip çalar. Python 
 | Komut | Kısa | Ne yapar |
 |---|---|---|
 | `-play <link veya şarkı adı>` | `-p` | Şarkıyı bulur, mp3 olarak indirir ve çalar. Bir şarkı çalarken yazılırsa sıraya ekler. |
-| `-skip` | `-s` | Sıradaki şarkıya geçer (sıra boşsa müzik durur). |
-| `-stop` | | Müziği durdurur, sırayı temizler, ses kanalından çıkar. |
-| `-queue` | `-q` | Çalan şarkıyı ve sırayı gösterir. |
+| `-search <ad>` | `-s` | YouTube (4), Spotify (3) ve SoundCloud (3) sonuçlarını listeler; 60 sn içinde numarayı yazan (yalnızca arayan kişi) seçer. |
+| `-skip` | `-n` | Sıradaki şarkıya geçer (sıra boşsa müzik durur). Şarkı loop'unu kapatır. |
+| `-stop` | | Müziği durdurur, sırayı temizler, loop'u kapatır, ses kanalından çıkar. |
+| `-pause` / `-resume` | | Duraklatır / devam eder. |
+| `-loop song\|queue\|off` | | Çalan şarkıyı ya da tüm sırayı tekrarlar. Tek başına `-loop` durumu söyler. |
+| `-np` | | Çalan şarkı, geçen süre ve isteyen. |
+| `-queue` | `-q` | Sırayı, toplam süreyi ve loop durumunu gösterir. |
+| `-remove <no>` | | Sıradan tek şarkı siler. |
+| `-shuffle` | | Sırayı karıştırır. |
+| `-help` | | Komut listesi. |
 
 - Sırada en fazla **10** şarkı bekleyebilir (çalan hariç).
 - **10 dakikadan** uzun şarkılar ve canlı yayınlar reddedilir.
-- Her şarkının mp3'ü bitince, geçilince ya da `-stop` ile hemen silinir (`downloads/` klasörü).
+- Her şarkının mp3'ü bitince, geçilince ya da `-stop` ile hemen silinir (`downloads/` klasörü);
+  loop'taki şarkıların dosyası loop sürdükçe tutulur.
 - Bot, `-play` yazan kişinin bulunduğu ses kanalına girer. Kanalda kimse kalmazsa durur;
   sıra bittikten 2 dakika sonra kanaldan çıkar.
 - Bot cevaplarını komut mesajına yanıt olarak yazar.
@@ -38,6 +46,21 @@ desteklediği diğer siteler) şarkılarını mp3 olarak indirip çalar. Python 
    ```powershell
    venv\Scripts\python.exe -m pip install -r requirements.txt
    ```
+
+## Spotify araması (isteğe bağlı)
+
+Spotify yalnızca arama listesi için kullanılır: seçilen şarkının sesi YouTube'dan gelir.
+
+1. [developer.spotify.com/dashboard](https://developer.spotify.com/dashboard) adresinde bir uygulama oluştur
+   (hesabında Premium olmalı).
+2. Client ID ve Client Secret'ı `config.json`'a ekle:
+   ```json
+   "spotify_id": "...",
+   "spotify_secret": "..."
+   ```
+   ya da `ZZ_SPOTIFY_ID` / `ZZ_SPOTIFY_SECRET` ortam değişkenlerini kullan. Ardından botu yeniden başlat.
+
+Ayarlanmazsa arama YouTube ve SoundCloud ile çalışır.
 
 ## Linux sunucuda 7/24 çalıştırma (systemd)
 
@@ -80,6 +103,8 @@ Token'ı dosya yerine ortam değişkeniyle vermek istersen servis dosyasına `En
 
 | Dosya | İçerik |
 |---|---|
+| `search.py` | YouTube / Spotify / SoundCloud araması |
+| `tests/` | `python -m unittest` ile çalışan testler |
 | `main.py` | Başlangıç (token / davet kodu), `-` komutları, ses kanalı bulma |
 | `music.py` | yt-dlp ile arama/indirme, ffmpeg ile çözme, kuyruk ve çalma |
 | `zirzir.py` | ZirZirCord bot API istemcisi: REST, gateway (Socket.IO), LiveKit ses |

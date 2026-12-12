@@ -1,0 +1,22 @@
+[Unit]
+Description=ZirZirCord Muzik Botu
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=@USER@
+WorkingDirectory=@DIR@
+ExecStart=@DIR@/venv/bin/python main.py
+Environment=PYTHONUNBUFFERED=1
+Restart=always
+RestartSec=5
+# Sunucu reboot/uzun kesintide sürekli denemeyi bırakma
+StartLimitIntervalSec=0
+# Hafif sertleştirme
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+
+[Install]
+WantedBy=multi-user.target

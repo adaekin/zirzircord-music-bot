@@ -39,6 +39,23 @@ desteklediği diğer siteler) şarkılarını mp3 olarak indirip çalar. Python 
    venv\Scripts\python.exe -m pip install -r requirements.txt
    ```
 
+## Linux sunucuda 7/24 çalıştırma (systemd)
+
+Debian/Ubuntu örneği. Bot çökerse ya da sunucu yeniden başlarsa systemd otomatik başlatır.
+
+1. Gerekenleri kur: `sudo apt update && sudo apt install -y python3 python3-venv python3-pip git`
+2. Projeyi sunucuya al (`git clone <repo>` ya da `scp`) ve `music-bot` klasörüne gir.
+3. Paketleri kur: `./kur.sh` (ffmpeg `imageio-ffmpeg` ile venv'e gelir, ayrıca kurmana gerek yok).
+4. **Bir kez elle çalıştır:** `./baslat.sh` → token'ı ve davet kodunu gir, "✅ Bağlandı" görünce `Ctrl+C`.
+   Token `config.json`'a (izin 600) kaydedilir; oturum sunucuda kayıtlı kaldığı için servis davet kodu istemez.
+5. Servisi kur ve başlat: `./kur.sh --service`
+6. Kontrol: `systemctl status zirzircord-bot` · canlı log: `journalctl -u zirzircord-bot -f`
+
+Günlük işler: yeniden başlat `sudo systemctl restart zirzircord-bot`, durdur `sudo systemctl stop zirzircord-bot`.
+YouTube değişince yt-dlp bozulabilir: `./update.sh` (yt-dlp'yi günceller ve botu yeniden başlatır).
+Token'ı dosya yerine ortam değişkeniyle vermek istersen servis dosyasına `Environment=ZZ_TOKEN=...`
+(ve `ZZ_API_URL`, `ZZ_INVITE_CODE`) ekleyebilirsin; etkileşimsiz modda eksik token varsa bot hata verip çıkar.
+
 ## Çalıştırma
 
 `baslat.bat`'a çift tıkla (ya da `venv\Scripts\python.exe main.py`).

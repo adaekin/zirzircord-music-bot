@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import re
 import sys
 from pathlib import Path
@@ -53,15 +54,28 @@ def load_config() -> dict:
         except json.JSONDecodeError:
             print("config.json okunamadı, yeniden soracağım.")
     changed = False
+    # Sunucuda (systemd) etkileşimsiz çalışmak için ortam değişkenleri config.json'a göre önceliklidir.
+    env_url, env_token = os.environ.get("ZZ_API_URL", "").strip(), os.environ.get("ZZ_TOKEN", "").strip()
+    if env_url:
+        cfg["api_url"] = env_url.rstrip("/")
+    if env_token:
+        cfg["token"] = env_token
+    interactive = sys.stdin.isatty()
     if not cfg.get("api_url"):
-        url = input(f"Sunucu (API) adresi [{DEFAULT_API}]: ").strip() or DEFAULT_API
+        url = (input(f"Sunucu (API) adresi [{DEFAULT_API}]: ").strip() if interactive else "") or DEFAULT_API
         cfg["api_url"] = url.rstrip("/")
         changed = True
     while not TOKEN_RE.match(cfg.get("token", "")):
+        if not interactive:
+            sys.exit("Geçerli bot token'ı yok: config.json'a yaz ya da ZZ_TOKEN ortam değişkenini ayarla.")
         cfg["token"] = input("Bot token'ı (zzb_…, Kullanıcı ayarları → Botlar): ").strip()
         changed = True
     if changed:
         CONFIG.write_text(json.dumps(cfg, indent=2), encoding="utf-8")
+        try:
+            CONFIG.chmod(0o600)  # token içerir (Windows'ta etkisiz)
+        except OSError:
+            pass
         print(f"Ayarlar kaydedildi: {CONFIG}")
     return cfg
 
@@ -321,7 +335,14 @@ def main():
     print("=== ZirZirCord Müzik Botu ===")
     cfg = load_config()
     args = [a for a in sys.argv[1:] if not a.startswith("-")]
-    code = parse_code(args[0]) if args else parse_code(input("Katılınacak oturumun davet kodu (boş = önceki oturumlar): "))
+    if args:
+        code = parse_code(args[0])
+    elif os.environ.get("ZZ_INVITE_CODE"):
+        code = parse_code(os.environ["ZZ_INVITE_CODE"])
+    elif sys.stdin.isatty():
+        code = parse_code(input("Katılınacak oturumun davet kodu (boş = önceki oturumlar): "))
+    else:
+        code = ""  # servis modu: daha önce katıldığı oturumlarla devam et
     try:
         asyncio.run(run(cfg, code))
     except KeyboardInterrupt:

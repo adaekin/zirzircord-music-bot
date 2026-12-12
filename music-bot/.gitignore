@@ -2,3 +2,6 @@ venv/
 downloads/
 config.json
 __pycache__/
+
+# Linux/sunucu
+*.log
